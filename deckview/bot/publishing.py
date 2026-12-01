@@ -41,6 +41,24 @@ def _format_to_mode(payload_format: Optional[str]) -> str:
     return FORMAT_MAP.get(payload_format, payload_format)
 
 
+def resolve_deck_mode(
+    payload_mode: Optional[str],
+    payload_format: Optional[str],
+    rendered_mode: Optional[str],
+) -> str:
+    """An explicit mode or the source's known format beats the renderer's guess.
+
+    The renderer infers the mode from its own card base and labelled some
+    Standard decks as Вольный; HSGuru and hearthstone-decks.net report the
+    format the deck was actually played in.
+    """
+    if payload_mode:
+        return payload_mode
+    if payload_format in FORMAT_MAP:
+        return FORMAT_MAP[payload_format]
+    return rendered_mode or _format_to_mode(payload_format)
+
+
 def _build_channel_caption(
     deck_name: str,
     streamer: str,
@@ -208,7 +226,7 @@ async def publish_deck(
     wins = _int_or_zero(payload.get("wins"))
     losses = _int_or_zero(payload.get("losses"))
     payload_format = payload.get("format")
-    deck_mode = payload.get("deck_mode") or deck_mode_from_api or _format_to_mode(payload_format)
+    deck_mode = resolve_deck_mode(payload.get("deck_mode"), payload_format, deck_mode_from_api)
     deck_class = normalize_deck_class_name(payload.get("deck_class") or deck_class_from_api)
     peak = _str_or_empty(payload.get("peak"))
     latest = _str_or_empty(payload.get("latest"))

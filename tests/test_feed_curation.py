@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import base64
+import json
+import tempfile
+import unittest
+from collections import Counter
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from deckview.bot.publishing import resolve_deck_mode
+from deckview.integrations import hs_data_api, hsguru_fetch
+from deckview.services.feed_curation import (
+    CurationSettings,
+    PublishedDeck,
+    archetype_key,
+    card_difference,
+    deck_cards,
+    select_feed_decks,
+)
+
+STANDARD_CODE = (
+    "AAECAf0GEsODB4KYB4ilB4mlB4qlB5GlB5OlB5SlB5WlB5alB5elB5qlB9rXB63ZB9vgB6D2B+35B4uGCAuPnwTnoASEmQfemwfenQeNvge32QeN3Aea9gfp+Qf6iQgAAA=="
+)
+NOW = datetime(2026, 12, 1, 12, 0, 0)
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def encode_deck(cards: Counter, *, hero: int = 893, fmt: int = 2) -> str:
+    singles = sorted(card for card, copies in cards.items() if copies == 1)
+    doubles = sorted(card for card, copies in cards.items() if copies == 2)
+    raw = bytearray(b"\x00\x01")
+    raw += _varint(fmt) + _varint(1) + _varint(hero)
+    for group in (singles, doubles):
+        raw += _varint(len(group))
+        for card in group:
+            raw += _varint(card)
+    raw += _varint(0)
+    return base64.b64encode(bytes(raw)).decode()
+
+
+def variant(base: Counter, *, swaps: int, start: int = 900000) -> Counter:
+    """Replace `swaps` single copies of the base list with new cards."""
+    cards = Counter(base)
+    removed = 0
+    for card in sorted(cards):
+        while cards[card] and removed < swaps:
+            cards[card] -= 1
+            removed += 1
+        if removed >= swaps:
+            break
+    cards = +cards
+    for offset in range(swaps):
+        cards[start + offset] += 1
+    return cards
+
+
+def candidate(code: str, *, archetype: str, wins: int, losses: int, rank: str = "", fmt: str = "Стандарт") -> dict:
+    return {
+        "deck_code": code,
+        "deck_name": archetype,
+        "_archetype_name": archetype,
+        "_normalized_format": fmt,
+        "wins": wins,
+        "losses": losses,
+        "legend_rank": rank,
+        "peak": rank,
+    }
+
+
+class DeckCardsTests(unittest.TestCase):
+    def test_decodes_a_renathal_deck(self) -> None:
+        cards = deck_cards(STANDARD_CODE)  # 18 single and 11 double copies
+        self.assertIsNotNone(cards)
+        self.assertEqual(sum(cards.values()), 40)
+        self.assertIsNone(deck_cards("not a deck"))
+
+    def test_card_difference_counts_changed_cards(self) -> None:
+        base = deck_cards(STANDARD_CODE)
+        self.assertEqual(card_difference(base, base), 0)
+        self.assertEqual(card_difference(base, variant(base, swaps=2)), 2)
+
+    def test_archetype_key_ignores_case_and_apostrophes(self) -> None:
+        self.assertEqual(archetype_key("Zee C'Thun Shaman"), archetype_key("zee c’thun  shaman"))
+
+
+class SelectFeedDecksTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = deck_cards(STANDARD_CODE)
+        self.settings = CurationSettings(publish_limit=0, daily_limit=0)
+
+    def select(self, candidates, *, published=(), winrates=None, settings=None):
+        return select_feed_decks(
+            candidates,
+            published=list(published),
+            archetype_winrates=winrates or {},
+            settings=settings or self.settings,
+            now=NOW,
+        )
+
+    def test_weak_archetype_needs_a_top_legend_rank(self) -> None:
+        winrates = {("Стандарт", archetype_key("Weak Warlock")): 46.0}
+        low = candidate(STANDARD_CODE, archetype="Weak Warlock", wins=12, losses=5, rank="850")
+        top = candidate(encode_deck(variant(self.base, swaps=8)), archetype="Weak Warlock", wins=12, losses=5, rank="42")
+        selected, rejected = self.select([low, top], winrates=winrates)
+        self.assertEqual(selected, [top])
+        self.assertEqual(rejected["weak_archetype"], 1)
+
+    def test_small_sample_from_a_normal_archetype_is_kept(self) -> None:
+        winrates = {("Стандарт", archetype_key("Rafaam Warlock")): 53.0}
+        deck = candidate(STANDARD_CODE, archetype="Rafaam Warlock", wins=10, losses=6)
+        selected, _ = self.select([deck], winrates=winrates)
+        self.assertEqual(selected, [deck])
+
+    def test_near_copy_of_a_recent_deck_is_skipped(self) -> None:
+        published = [PublishedDeck(STANDARD_CODE, "Стандарт", "", NOW - timedelta(days=2))]
+        near = candidate(encode_deck(variant(self.base, swaps=2)), archetype="Rafaam Warlock", wins=20, losses=9)
+        far = candidate(encode_deck(variant(self.base, swaps=6)), archetype="Rafaam Warlock", wins=20, losses=9)
+        selected, rejected = self.select([near, far], published=published)
+        self.assertEqual(selected, [far])
+        self.assertEqual(rejected["similar_recent"], 1)
+
+    def test_old_or_other_format_decks_do_not_block(self) -> None:
+        published = [
+            PublishedDeck(STANDARD_CODE, "Стандарт", "", NOW - timedelta(days=8)),
+            PublishedDeck(STANDARD_CODE, "Вольный", "", NOW - timedelta(hours=1)),
+        ]
+        deck = candidate(encode_deck(variant(self.base, swaps=1)), archetype="Rafaam Warlock", wins=20, losses=9)
+        selected, _ = self.select([deck], published=published)
+        self.assertEqual(selected, [deck])
+
+    def test_near_copies_in_one_batch_keep_the_best(self) -> None:
+        weaker = candidate(STANDARD_CODE, archetype="Rafaam Warlock", wins=9, losses=7, rank="900")
+        stronger = candidate(encode_deck(variant(self.base, swaps=1)), archetype="Rafaam Warlock", wins=30, losses=10, rank="900")
+        selected, rejected = self.select([weaker, stronger])
+        self.assertEqual(selected, [stronger])
+        self.assertEqual(rejected["similar_recent"], 1)
+
+    def test_archetype_daily_limit(self) -> None:
+        published = [
+            PublishedDeck(encode_deck(variant(self.base, swaps=10, start=800000)), "Стандарт", archetype_key("Rafaam Warlock"), NOW - timedelta(hours=3)),
+            PublishedDeck(encode_deck(variant(self.base, swaps=10, start=810000)), "Стандарт", archetype_key("Rafaam Warlock"), NOW - timedelta(hours=5)),
+        ]
+        deck = candidate(STANDARD_CODE, archetype="Rafaam Warlock", wins=20, losses=9)
+        selected, rejected = self.select([deck], published=published)
+        self.assertEqual(selected, [])
+        self.assertEqual(rejected["archetype_daily_limit"], 1)
+
+    def test_top_ranks_then_pulled_winrate_then_cycle_limit(self) -> None:
+        top = candidate(encode_deck(variant(self.base, swaps=8, start=700000)), archetype="A Deck", wins=9, losses=7, rank="35")
+        lucky = candidate(encode_deck(variant(self.base, swaps=8, start=710000)), archetype="B Deck", wins=15, losses=1, rank="900")
+        solid = candidate(encode_deck(variant(self.base, swaps=8, start=720000)), archetype="C Deck", wins=70, losses=30, rank="900")
+        selected, rejected = self.select([lucky, solid, top], settings=CurationSettings(publish_limit=2, daily_limit=0))
+        self.assertEqual(selected, [top, solid])
+        self.assertEqual(rejected["cycle_limit"], 1)
+        self.assertEqual(selected[0]["_archetype_key"], "a deck")
+
+    def test_daily_ceiling_counts_every_published_deck(self) -> None:
+        published = [
+            PublishedDeck(encode_deck(variant(self.base, swaps=10, start=600000 + 100 * index)), "Вольный", "", NOW - timedelta(hours=2))
+            for index in range(4)
+        ]
+        decks = [
+            candidate(encode_deck(variant(self.base, swaps=10, start=500000 + 100 * index)), archetype=f"Deck {index}", wins=20, losses=9)
+            for index in range(3)
+        ]
+        selected, rejected = self.select(decks, published=published, settings=CurationSettings(publish_limit=3, daily_limit=5))
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(rejected["cycle_limit"], 2)
+        selected, rejected = self.select(decks, published=published, settings=CurationSettings(publish_limit=3, daily_limit=4))
+        self.assertEqual((selected, rejected["daily_limit"]), ([], 3))
+
+
+class StreamerStreamTests(unittest.TestCase):
+    ROW = {
+        "deck_id": 42678942,
+        "deck_code": STANDARD_CODE,
+        "archetype": "AYAYA Rogue",
+        "format": "standard",
+        "peak_rank": 87,
+        "latest_rank": None,
+        "worst_rank": 350,
+        "wins": 62,
+        "losses": 52,
+        "games": 114,
+        "last_played_at": "2026-12-01T02:01:37+00:00",
+        "hsguru_url": "https://www.hsguru.com/deck/42678942",
+        "streamer": {"slug": "pizzahs", "display_name": "PizzaHS"},
+    }
+
+    def test_row_without_archetype_has_no_quota_bucket(self) -> None:
+        deck = hs_data_api.normalize_streamer_stream_row(dict(self.ROW, archetype=None))
+        self.assertEqual((deck["deck_name"], deck["archetype"]), ("Deck", ""))
+        payload = hsguru_fetch._deck_to_payload(dict(deck, deck_name_source="Deck"))
+        self.assertEqual(payload["_archetype_name"], "")
+
+    def test_normalizes_a_stream_row(self) -> None:
+        deck = hs_data_api.normalize_streamer_stream_row(self.ROW, fetched_at="2026-12-01T02:05:24Z")
+        self.assertEqual(deck["format"], "Standard")
+        self.assertEqual(deck["streamer"], "PizzaHS")
+        self.assertEqual((deck["wins"], deck["losses"], deck["total_games"]), (62, 52, 114))
+        self.assertEqual((deck["peak"], deck["latest"], deck["worst"], deck["legend_rank"]), ("87", "", "350", "87"))
+        self.assertEqual(deck["archetype"], "AYAYA Rogue")
+        self.assertEqual(deck["source_url"], "https://www.hsguru.com/deck/42678942")
+
+    def test_snapshot_source_reads_the_stream_and_pages(self) -> None:
+        pages = [
+            {"data": [dict(self.ROW, deck_code=STANDARD_CODE)] * hs_data_api.STREAMER_STREAM_PAGE_SIZE, "meta": {"fetched_at": "t"}},
+            {"data": [], "meta": {"fetched_at": "t"}},
+        ]
+        with mock.patch.object(hs_data_api, "_fetch_api_json", side_effect=pages) as fetch, \
+                mock.patch.object(hs_data_api, "HS_DATA_API_STREAMER_STREAM", True), \
+                mock.patch.object(hs_data_api, "fetch_dataset") as dataset:
+            decks, stats = hs_data_api.get_streamer_decks([hs_data_api.STREAMER_SNAPSHOT_SOURCE_ID])
+        self.assertEqual(len(decks), 1)
+        self.assertEqual(stats[0]["rows"], hs_data_api.STREAMER_STREAM_PAGE_SIZE)
+        self.assertEqual(fetch.call_args_list[1].args[1]["offset"], hs_data_api.STREAMER_STREAM_PAGE_SIZE)
+        self.assertEqual(fetch.call_args_list[0].args[1]["max_rank"], 1000)
+        dataset.assert_not_called()
+
+    def test_stream_failure_falls_back_to_the_snapshot(self) -> None:
+        snapshot = {
+            "state": "ok",
+            "data": {"url": "https://www.hsguru.com/streamer-decks", "structured": {"type": "streamer_decks", "rows": [
+                {"Deck": "Rafaam Warlock", "deck_code": STANDARD_CODE, "Streamer": "X", "Format": "Standard", "Win - Loss": "20 - 9"},
+            ]}},
+        }
+        with mock.patch.object(hs_data_api, "_fetch_api_json", side_effect=hs_data_api.HSDataAPIError("down")), \
+                mock.patch.object(hs_data_api, "HS_DATA_API_STREAMER_STREAM", True), \
+                mock.patch.object(hs_data_api, "fetch_dataset", return_value=snapshot):
+            decks, stats = hs_data_api.get_streamer_decks([hs_data_api.STREAMER_SNAPSHOT_SOURCE_ID])
+        self.assertEqual([deck["streamer"] for deck in decks], ["X"])
+        self.assertIn("error", stats[0])
+
+
+class PublishFlowTests(unittest.TestCase):
+    def test_source_format_beats_the_rendered_mode(self) -> None:
+        self.assertEqual(resolve_deck_mode(None, "Standard", "Вольный"), "Стандарт")
+        self.assertEqual(resolve_deck_mode("Потасовка", "Standard", "Вольный"), "Потасовка")
+        self.assertEqual(resolve_deck_mode(None, "", "Вольный"), "Вольный")
+        self.assertEqual(resolve_deck_mode(None, None, None), "Стандарт")
+
+    def test_curated_payload_records_its_archetype(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            seen_path = Path(directory) / "seen.json"
+            with mock.patch.object(hsguru_fetch, "_seen_path", return_value=seen_path), \
+                    mock.patch.object(hsguru_fetch, "_lock_path", return_value=Path(directory) / "lock"), \
+                    mock.patch.object(hsguru_fetch, "get_archetype_winrates", return_value={"Rafaam Warlock": 53.0}):
+                deck = {
+                    "deck_code": STANDARD_CODE,
+                    "deck_name": "Рафаам Чернокнижник",
+                    "deck_name_source": "Rafaam Warlock",
+                    "format": "Standard",
+                    "wins": 20,
+                    "losses": 9,
+                }
+                payloads = hsguru_fetch.payloads_from_decks([deck], limit=0)
+                selected, rejected = hsguru_fetch.curate_payloads(payloads, limit=None)
+                self.assertEqual(len(selected), 1)
+                self.assertEqual(rejected, {})
+                hsguru_fetch.mark_deck_published(selected[0])
+                stored = json.loads(seen_path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["decks"][STANDARD_CODE]["archetype"], "rafaam warlock")
+        self.assertEqual(stored["decks"][STANDARD_CODE]["format"], "Стандарт")
+
+
+if __name__ == "__main__":
+    unittest.main()

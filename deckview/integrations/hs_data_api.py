@@ -22,6 +22,10 @@ from deckview.config import (
     HS_DATA_API_META_STANDARD_SOURCE,
     HS_DATA_API_META_WILD_SOURCE,
     HS_DATA_API_STREAMER_SOURCES,
+    HS_DATA_API_STREAMER_STREAM,
+    HS_DATA_API_STREAMER_STREAM_DAYS,
+    HS_DATA_API_STREAMER_STREAM_MAX_RANK,
+    HS_DATA_API_STREAMER_STREAM_MAX_ROWS,
     HS_DATA_API_TIMEOUT,
     HS_DATA_API_USER_AGENT,
 )
@@ -32,7 +36,13 @@ class HSDataAPIError(RuntimeError):
 
 
 _CACHE_TTL = 900
+# The legacy 60-minute snapshot dataset; with HS_DATA_API_STREAMER_STREAM this id
+# reads the full streamer store instead.
+STREAMER_SNAPSHOT_SOURCE_ID = "hsguru_streamer_decks_legend_1000"
+STREAMER_STREAM_PAGE_SIZE = 200
+_STREAM_FORMATS = {"standard": "Standard", "wild": "Wild"}
 _dataset_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_archetype_winrate_cache: Dict[str, tuple[float, Dict[str, float]]] = {}
 _db_decks_cache: Dict[tuple[str, str, str, str, int], tuple[float, List[Dict[str, Any]]]] = {}
 _deck_code_re = re.compile(r"\bAAE[A-Za-z0-9+/]{40,}={0,3}")
 
@@ -111,6 +121,29 @@ def fetch_dataset(source_id: str, *, use_cache: bool = True) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise HSDataAPIError(f"{source_id}: non-object JSON payload")
     _dataset_cache[source_id] = (now, payload)
+    return payload
+
+
+def _fetch_api_json(path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if not HS_DATA_API_ENABLED:
+        raise HSDataAPIError("HS Data API is disabled")
+    request = urllib.request.Request(
+        _api_url(path, params),
+        headers={
+            "Accept": "application/json",
+            "User-Agent": HS_DATA_API_USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=HS_DATA_API_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        snippet = e.read(240).decode("utf-8", "replace").replace("\n", " ").strip()
+        raise HSDataAPIError(f"{path} HTTP {e.code}: {snippet}") from e
+    except Exception as e:
+        raise HSDataAPIError(f"{path}: {e}") from e
+    if not isinstance(payload, dict):
+        raise HSDataAPIError(f"{path}: non-object JSON payload")
     return payload
 
 
@@ -334,6 +367,115 @@ def normalize_hearthstone_decks_row(
     }
 
 
+def normalize_streamer_stream_row(row: Dict[str, Any], *, fetched_at: str = "") -> Optional[Dict[str, Any]]:
+    """Normalize a /v1/hsguru/streamer-decks row into Deckview's deck shape."""
+    if not isinstance(row, dict):
+        return None
+    deck_code = _extract_deck_code(row.get("deck_code"))
+    if not deck_code:
+        return None
+    archetype = _first_text(row, "archetype")
+    wins = max(0, _safe_int(row.get("wins")))
+    losses = max(0, _safe_int(row.get("losses")))
+    streamer = row.get("streamer") if isinstance(row.get("streamer"), dict) else {}
+    streamer_name = _first_text(streamer, "display_name", "slug")
+
+    def rank_text(key: str) -> str:
+        value = _safe_int(row.get(key))
+        return str(value) if value > 0 else ""
+
+    return {
+        "deck_code": deck_code,
+        "deck_name": archetype or "Deck",
+        "deck_name_en": archetype or "Deck",
+        "archetype": archetype,
+        "streamer": streamer_name,
+        "format": _STREAM_FORMATS.get(str(row.get("format") or "").strip().lower(), ""),
+        "wins": wins,
+        "losses": losses,
+        "total_games": wins + losses,
+        "peak": rank_text("peak_rank"),
+        "latest": rank_text("latest_rank"),
+        "worst": rank_text("worst_rank"),
+        "legend_rank": rank_text("peak_rank"),
+        "last_played": _first_text(row, "last_played_at"),
+        "source_id": "hsguru_streamers",
+        "source_url": _first_text(row, "hsguru_url") or "https://www.hsguru.com/streamer-decks",
+        "source_fetched_at": fetched_at,
+    }
+
+
+def get_streamer_stream_decks() -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Read every streamer deck played in the last days from the Data API store."""
+    rows: List[Dict[str, Any]] = []
+    meta: Dict[str, Any] = {}
+    offset = 0
+    max_pages = -(-HS_DATA_API_STREAMER_STREAM_MAX_ROWS // STREAMER_STREAM_PAGE_SIZE)
+    for _ in range(max_pages):
+        payload = _fetch_api_json(
+            "/v1/hsguru/streamer-decks",
+            {
+                "days": HS_DATA_API_STREAMER_STREAM_DAYS,
+                "max_rank": HS_DATA_API_STREAMER_STREAM_MAX_RANK or None,
+                "limit": STREAMER_STREAM_PAGE_SIZE,
+                "offset": offset,
+            },
+        )
+        page = payload.get("data")
+        if not isinstance(page, list):
+            raise HSDataAPIError("/v1/hsguru/streamer-decks: no data list")
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        rows.extend(row for row in page if isinstance(row, dict))
+        if len(page) < STREAMER_STREAM_PAGE_SIZE:
+            break
+        offset += STREAMER_STREAM_PAGE_SIZE
+
+    fetched_at = str(meta.get("fetched_at") or "")
+    decks = [deck for deck in (normalize_streamer_stream_row(row, fetched_at=fetched_at) for row in rows) if deck]
+    stats = {
+        "source_id": "hsguru_streamers",
+        "type": "streamer_stream",
+        "state": "stale" if meta.get("stale") else "ok",
+        "fetched_at": fetched_at,
+        "rows": len(rows),
+        "parsed_decks": len(decks),
+    }
+    return decks, stats
+
+
+def get_archetype_winrates(format_name: str, *, min_games: int = 1000) -> Dict[str, float]:
+    """Archetype name -> winrate (%) for the current patch, all ranks, from HSGuru."""
+    format_name = (format_name or "").strip().lower()
+    now = time.monotonic()
+    cached = _archetype_winrate_cache.get(format_name)
+    if cached and now - cached[0] < _CACHE_TTL:
+        return cached[1]
+
+    result: Dict[str, float] = {}
+    offset = 0
+    for _ in range(20):
+        payload = _fetch_api_json(
+            "/v1/hsguru/archetypes",
+            {"format": format_name, "min_games": min_games, "limit": 200, "offset": offset},
+        )
+        page = payload.get("data")
+        if not isinstance(page, list):
+            break
+        for row in page:
+            if not isinstance(row, dict) or not row.get("archetype"):
+                continue
+            try:
+                result[str(row["archetype"])] = float(row.get("winrate"))
+            except (TypeError, ValueError):
+                continue
+        if len(page) < 200:
+            break
+        offset += 200
+
+    _archetype_winrate_cache[format_name] = (now, result)
+    return result
+
+
 def _dedupe_by_code(decks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ordered: List[str] = []
     by_code: Dict[str, Dict[str, Any]] = {}
@@ -361,6 +503,17 @@ def get_streamer_decks(source_ids: Optional[Iterable[str]] = None) -> tuple[List
     errors: List[str] = []
 
     for source_id in sources:
+        if source_id == STREAMER_SNAPSHOT_SOURCE_ID and HS_DATA_API_STREAMER_STREAM:
+            try:
+                parsed, stream_stats = get_streamer_stream_decks()
+                if not parsed:
+                    raise HSDataAPIError("streamer stream returned no decks")
+                decks.extend(parsed)
+                stats.append(stream_stats)
+                continue
+            except Exception as e:
+                # Fall back to the snapshot dataset below.
+                stats.append({"source_id": "hsguru_streamers", "error": str(e)[:300]})
         try:
             dataset = fetch_dataset(source_id)
             structured = _structured(dataset)

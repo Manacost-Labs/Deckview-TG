@@ -36,8 +36,15 @@ from deckview.config import (
     HSGURU_MIN_PARSED_DECKS,
     HSGURU_PUBLISH_BATCH_LIMIT,
     HSGURU_PROXY_URLS,
+    HSGURU_ARCHETYPE_DAILY_LIMIT,
+    HSGURU_DAILY_PUBLISH_LIMIT,
     HSGURU_SEEN_PATH,
+    HSGURU_SIMILAR_DECK_DAYS,
+    HSGURU_SIMILAR_DECK_MAX_DIFF,
     HSGURU_STATUS_PATH,
+    HSGURU_STREAM_PUBLISH_LIMIT,
+    HSGURU_WEAK_ARCHETYPE_MAX_RANK,
+    HSGURU_WEAK_ARCHETYPE_WINRATE,
     HSGURU_STREAMER_OFFSETS,
     HSGURU_STREAMER_PAGE_LIMIT,
     HSGURU_USER_AGENT,
@@ -77,11 +84,15 @@ from bs4 import BeautifulSoup
 
 from framework.http_session import get_http_session
 
+from deckview.services.feed_curation import CurationSettings, PublishedDeck, archetype_key, select_feed_decks
+
 try:
     from deckview.integrations.hs_data_api import HSDataAPIError, get_streamer_decks as get_data_api_streamer_decks
+    from deckview.integrations.hs_data_api import get_archetype_winrates
 except Exception:
     HSDataAPIError = RuntimeError
     get_data_api_streamer_decks = None
+    get_archetype_winrates = None
 
 FORMAT_MAP = {
     "Standard": "Стандарт",
@@ -210,6 +221,7 @@ def save_seen(seen_data: Dict[str, Any]) -> None:
             k: {
                 "published_at": v.get("published_at", ""),
                 "format": v.get("format", ""),
+                "archetype": v.get("archetype", ""),
             }
             for k, v in seen_data.get("decks", {}).items()
         },
@@ -907,6 +919,9 @@ def _deck_to_payload(deck: Dict[str, Any]) -> Dict[str, Any]:
         "source_url": deck.get("source_url", ""),
     }
     payload["_normalized_format"] = mode
+    archetype_name = str(deck.get("archetype") or deck.get("deck_name_source") or deck.get("deck_name_en") or "").strip()
+    # "Deck" is the placeholder for a list without a recognised archetype.
+    payload["_archetype_name"] = "" if archetype_name.lower() == "deck" else archetype_name
     payload["_deck"] = deck
     return payload
 
@@ -935,6 +950,70 @@ def payloads_from_decks(
         if max_items and len(payloads) >= max_items:
             break
     return payloads
+
+
+def _published_history(seen_data: Dict[str, Any]) -> List[PublishedDeck]:
+    history: List[PublishedDeck] = []
+    for code, info in (seen_data.get("decks") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        try:
+            published_at = datetime.fromisoformat(str(info.get("published_at") or ""))
+        except ValueError:
+            continue
+        if published_at.tzinfo is not None:
+            published_at = published_at.astimezone().replace(tzinfo=None)
+        history.append(PublishedDeck(
+            deck_code=code,
+            format=str(info.get("format") or ""),
+            archetype=str(info.get("archetype") or ""),
+            published_at=published_at,
+        ))
+    return history
+
+
+def _archetype_winrate_index() -> Dict[tuple, float]:
+    """(normalized format, archetype key) -> HSGuru winrate for the current patch."""
+    index: Dict[tuple, float] = {}
+    if get_archetype_winrates is None:
+        return index
+    for api_format, mode in (("standard", FORMAT_MAP["Standard"]), ("wild", FORMAT_MAP["Wild"])):
+        try:
+            rates = get_archetype_winrates(api_format)
+        except Exception as e:
+            print(f"[HSGuru] archetype winrates unavailable for {api_format}: {e}")
+            continue
+        for name, winrate in rates.items():
+            index[(mode, archetype_key(name))] = winrate
+    return index
+
+
+def curate_payloads(
+    payloads: List[Dict[str, Any]],
+    *,
+    limit: Optional[int] = None,
+) -> tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Keep the strongest, most varied new decks (see deckview/services/feed_curation.py)."""
+    if not payloads:
+        return [], {}
+    # HSGURU_PUBLISH_BATCH_LIMIT is the older per-cycle knob and wins when it is set.
+    max_items = limit if limit is not None else (HSGURU_PUBLISH_BATCH_LIMIT or HSGURU_STREAM_PUBLISH_LIMIT)
+    selected, rejected = select_feed_decks(
+        payloads,
+        published=_published_history(load_seen()),
+        archetype_winrates=_archetype_winrate_index(),
+        settings=CurationSettings(
+            similar_days=HSGURU_SIMILAR_DECK_DAYS,
+            max_card_diff=HSGURU_SIMILAR_DECK_MAX_DIFF,
+            archetype_daily_limit=HSGURU_ARCHETYPE_DAILY_LIMIT,
+            weak_winrate=HSGURU_WEAK_ARCHETYPE_WINRATE,
+            weak_max_rank=HSGURU_WEAK_ARCHETYPE_MAX_RANK,
+            publish_limit=max_items,
+            daily_limit=HSGURU_DAILY_PUBLISH_LIMIT,
+        ),
+        now=datetime.now(),
+    )
+    return selected, dict(rejected)
 
 
 def payloads_from_html(
@@ -969,7 +1048,8 @@ def get_new_decks(limit: Optional[int] = None) -> List[Dict[str, Any]]:
             if not decks:
                 raise HSDataAPIError("api returned no streamer decks")
 
-            payloads = payloads_from_decks(decks, limit=limit)
+            candidates = payloads_from_decks(decks, limit=0)
+            payloads, rejected = curate_payloads(candidates, limit=limit)
             publishable_all = payloads_from_decks(decks, limit=0, include_seen=True)
             seen_data = load_seen()
             status = {
@@ -980,14 +1060,17 @@ def get_new_decks(limit: Optional[int] = None) -> List[Dict[str, Any]]:
                 "parsed_raw": len(api_decks),
                 "parsed_unique": len(decks),
                 "publishable_all": len(publishable_all),
-                "publishable_new": len(payloads),
+                "publishable_new": len(candidates),
+                "selected": len(payloads),
+                "rejected": rejected,
                 "seen_codes": len(seen_data.get("codes", set())),
                 "duration_sec": round(time.time() - started, 3),
             }
             _write_status(status)
             print(
                 f"[HSGuru] source=hs_data_api parsed_unique={len(decks)} "
-                f"publishable_all={len(publishable_all)} publishable_new={len(payloads)}"
+                f"publishable_all={len(publishable_all)} publishable_new={len(candidates)} "
+                f"selected={len(payloads)} rejected={rejected}"
             )
             return payloads
         except Exception as e:
@@ -1038,7 +1121,8 @@ def get_new_decks(limit: Optional[int] = None) -> List[Dict[str, Any]]:
         })
         return []
 
-    payloads = payloads_from_decks(decks, limit=limit)
+    candidates = payloads_from_decks(decks, limit=0)
+    payloads, rejected = curate_payloads(candidates, limit=limit)
     publishable_all = payloads_from_decks(decks, limit=0, include_seen=True)
     seen_data = load_seen()
     status = {
@@ -1050,14 +1134,17 @@ def get_new_decks(limit: Optional[int] = None) -> List[Dict[str, Any]]:
         "parsed_raw": len(raw_decks),
         "parsed_unique": len(decks),
         "publishable_all": len(publishable_all),
-        "publishable_new": len(payloads),
+        "publishable_new": len(candidates),
+        "selected": len(payloads),
+        "rejected": rejected,
         "seen_codes": len(seen_data.get("codes", set())),
         "duration_sec": round(time.time() - started, 3),
     }
     _write_status(status)
     print(
         f"[HSGuru] pages={len(pages)} parsed_unique={len(decks)} "
-        f"publishable_all={len(publishable_all)} publishable_new={len(payloads)}"
+        f"publishable_all={len(publishable_all)} publishable_new={len(candidates)} "
+        f"selected={len(payloads)} rejected={rejected}"
     )
     return payloads
 
@@ -1081,6 +1168,7 @@ def mark_deck_published(payload: Dict[str, Any]) -> None:
         seen_data["decks"][code] = {
             "published_at": datetime.now().isoformat(),
             "format": norm,
+            "archetype": payload.get("_archetype_key") or archetype_key(payload.get("_archetype_name")),
         }
         seen_data["last_published_format"] = norm
         save_seen(seen_data)

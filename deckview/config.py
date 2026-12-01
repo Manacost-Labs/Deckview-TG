@@ -121,6 +121,18 @@ HSGURU_META_URL = os.getenv("HSGURU_META_URL", "https://www.hsguru.com/meta").st
 HSGURU_SEEN_PATH = os.getenv("HSGURU_SEEN_PATH", "cache/hsguru_seen.json")
 HSGURU_PUBLISH_BATCH_LIMIT = max(0, int(os.getenv("HSGURU_PUBLISH_BATCH_LIMIT", "0") or "0"))
 HSGURU_MIN_GAMES = max(0, int(os.getenv("HSGURU_MIN_GAMES", "15") or "15"))
+# Feed curation (deckview/services/feed_curation.py). Small samples stay allowed;
+# variety and archetype strength decide which new decks reach the site.
+HSGURU_STREAM_PUBLISH_LIMIT = max(0, int(os.getenv("HSGURU_STREAM_PUBLISH_LIMIT", "3") or "3"))
+HSGURU_DAILY_PUBLISH_LIMIT = max(0, int(os.getenv("HSGURU_DAILY_PUBLISH_LIMIT", "30") or "30"))
+HSGURU_SIMILAR_DECK_DAYS = max(0, int(os.getenv("HSGURU_SIMILAR_DECK_DAYS", "7") or "7"))
+HSGURU_SIMILAR_DECK_MAX_DIFF = max(0, int(os.getenv("HSGURU_SIMILAR_DECK_MAX_DIFF", "3") or "3"))
+HSGURU_ARCHETYPE_DAILY_LIMIT = max(0, int(os.getenv("HSGURU_ARCHETYPE_DAILY_LIMIT", "2") or "2"))
+HSGURU_WEAK_ARCHETYPE_WINRATE = max(
+    0.0,
+    float(os.getenv("HSGURU_WEAK_ARCHETYPE_WINRATE", "48").replace(",", ".")),
+)
+HSGURU_WEAK_ARCHETYPE_MAX_RANK = max(0, int(os.getenv("HSGURU_WEAK_ARCHETYPE_MAX_RANK", "200") or "200"))
 HSGURU_STREAMER_PAGE_LIMIT = max(20, int(os.getenv("HSGURU_STREAMER_PAGE_LIMIT", "100") or "100"))
 HSGURU_STREAMER_OFFSETS = tuple(
     int(value.strip())
@@ -210,6 +222,25 @@ HS_DATA_API_META_WILD_SOURCE = os.getenv(
     "HS_DATA_API_META_WILD_SOURCE",
     "hsguru_meta_wild_top_legend",
 ).strip()
+# The legacy `hsguru_streamer_decks_legend_1000` dataset is a 60-minute HSGuru
+# snapshot refreshed every three hours, so most streamer decks were never seen.
+# When enabled, that source id reads the full streamer store instead
+# (/v1/hsguru/streamer-decks, refreshed every five minutes).
+HS_DATA_API_STREAMER_STREAM = os.getenv("HS_DATA_API_STREAMER_STREAM", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+HS_DATA_API_STREAMER_STREAM_DAYS = max(1, int(os.getenv("HS_DATA_API_STREAMER_STREAM_DAYS", "1") or "1"))
+HS_DATA_API_STREAMER_STREAM_MAX_RANK = max(
+    0,
+    int(os.getenv("HS_DATA_API_STREAMER_STREAM_MAX_RANK", "1000") or "1000"),
+)
+HS_DATA_API_STREAMER_STREAM_MAX_ROWS = max(
+    200,
+    int(os.getenv("HS_DATA_API_STREAMER_STREAM_MAX_ROWS", "1000") or "1000"),
+)
 HS_DATA_API_DECK_INDEX_SOURCES = tuple(
     source_id.strip()
     for source_id in os.getenv(

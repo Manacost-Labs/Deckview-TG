@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The site deck feed now reads the full HSGuru streamer store
+  (`/v1/hsguru/streamer-decks`, refreshed every five minutes). It used to read
+  the 60-minute snapshot refreshed every three hours. The snapshot remains the
+  fallback, and `HS_DATA_API_STREAMER_STREAM=0` turns the new source off.
+- New decks are curated by `deckview.services.feed_curation`:
+  - a weak archetype (under 48% on HSGuru) needs a top-200 Legend peak;
+  - a deck within 3 cards of one published in the last 7 days is skipped;
+  - at most 2 decks per archetype a day, 3 per cycle and 30 a day.
+  Small samples remain allowed. `cache/hsguru_seen.json` now records each
+  deck's archetype.
+- The publish mode prefers the source format (Standard/Wild) over the
+  renderer's card-base guess, which had labelled Standard decks as Вольный.
+
 - Upload a lighter q85 4:2:0 copy of each new deck render to Telegram
   (~39% smaller on the Reno fixtures); the q92 artifact stays for the render
   cache and downloads. New `telegram_photo_ms` perf field.
