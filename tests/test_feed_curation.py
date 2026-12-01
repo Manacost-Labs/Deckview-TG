@@ -252,6 +252,23 @@ class PublishFlowTests(unittest.TestCase):
         self.assertEqual(resolve_deck_mode(None, "", "Вольный"), "Вольный")
         self.assertEqual(resolve_deck_mode(None, None, None), "Стандарт")
 
+    def test_cycle_limit_uses_the_smaller_knob(self) -> None:
+        captured = {}
+
+        def fake_select(payloads, **kwargs):
+            captured["limit"] = kwargs["settings"].publish_limit
+            return [], Counter()
+
+        with mock.patch.object(hsguru_fetch, "HSGURU_PUBLISH_BATCH_LIMIT", 10), \
+                mock.patch.object(hsguru_fetch, "HSGURU_STREAM_PUBLISH_LIMIT", 3), \
+                mock.patch.object(hsguru_fetch, "select_feed_decks", side_effect=fake_select), \
+                mock.patch.object(hsguru_fetch, "load_seen", return_value={"codes": set(), "decks": {}}), \
+                mock.patch.object(hsguru_fetch, "_archetype_winrate_index", return_value={}):
+            hsguru_fetch.curate_payloads([{"deck_code": STANDARD_CODE}])
+            self.assertEqual(captured["limit"], 3)
+            hsguru_fetch.curate_payloads([{"deck_code": STANDARD_CODE}], limit=1)
+            self.assertEqual(captured["limit"], 1)
+
     def test_curated_payload_records_its_archetype(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             seen_path = Path(directory) / "seen.json"

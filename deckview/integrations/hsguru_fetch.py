@@ -996,8 +996,13 @@ def curate_payloads(
     """Keep the strongest, most varied new decks (see deckview/services/feed_curation.py)."""
     if not payloads:
         return [], {}
-    # HSGURU_PUBLISH_BATCH_LIMIT is the older per-cycle knob and wins when it is set.
-    max_items = limit if limit is not None else (HSGURU_PUBLISH_BATCH_LIMIT or HSGURU_STREAM_PUBLISH_LIMIT)
+    if limit is not None:
+        max_items = max(0, int(limit))
+    else:
+        # Both per-cycle knobs are upper bounds: the older HSGURU_PUBLISH_BATCH_LIMIT
+        # (set to 10 in production) must not lift the curated limit.
+        bounds = [value for value in (HSGURU_PUBLISH_BATCH_LIMIT, HSGURU_STREAM_PUBLISH_LIMIT) if value]
+        max_items = min(bounds) if bounds else 0
     selected, rejected = select_feed_decks(
         payloads,
         published=_published_history(load_seen()),
