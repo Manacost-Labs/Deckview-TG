@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,6 +42,11 @@ _CACHE_TTL = 900
 STREAMER_SNAPSHOT_SOURCE_ID = "hsguru_streamer_decks_legend_1000"
 STREAMER_STREAM_PAGE_SIZE = 200
 _STREAM_FORMATS = {"standard": "Standard", "wild": "Wild"}
+# HSReplay Streamer Decks dataset (Data API source ``hsreplay_streamer_decks``):
+# Standard/Wild ranked decks that peaked in Legend top 1000 and every Tavern
+# Brawl deck. Brawl gets its own format so it lands in the «Потасовка» mode.
+HSREPLAY_STREAMER_STRUCTURED_TYPE = "hsreplay_streamer_decks"
+_HSREPLAY_FORMATS = {"standard": "Standard", "wild": "Wild", "brawl": "Brawl"}
 _dataset_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 _archetype_winrate_cache: Dict[str, tuple[float, Dict[str, float]]] = {}
 _db_decks_cache: Dict[tuple[str, str, str, str, int], tuple[float, List[Dict[str, Any]]]] = {}
@@ -367,6 +373,71 @@ def normalize_hearthstone_decks_row(
     }
 
 
+def _parse_utc(value: Any) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def normalize_hsreplay_streamer_row(
+    row: Dict[str, Any],
+    *,
+    source_id: str,
+    dataset: Dict[str, Any],
+    now: Optional[datetime] = None,
+    max_age_days: int = HS_DATA_API_STREAMER_STREAM_DAYS,
+) -> Optional[Dict[str, Any]]:
+    """Normalize an HSReplay streamer-deck row; only decks played in the last days."""
+    if not isinstance(row, dict):
+        return None
+    deck_code = _extract_deck_code(row.get("deck_code"))
+    deck_format = _HSREPLAY_FORMATS.get(str(row.get("format") or "").strip().lower(), "")
+    if not deck_code or not deck_format:
+        return None
+    played_at = _parse_utc(row.get("last_played_at"))
+    now = now or datetime.now(timezone.utc)
+    if played_at is None or played_at < now - timedelta(days=max(1, max_age_days)):
+        return None
+
+    archetype = _first_text(row, "archetype")
+    games = max(0, _safe_int(row.get("games")))
+    wins = min(games, max(0, _safe_int(row.get("wins"))))
+    losses = games - wins
+
+    def rank_text(key: str) -> str:
+        value = _safe_int(row.get(key))
+        return str(value) if value > 0 else ""
+
+    source_url = _first_text(row, "deck_url")
+    if not source_url.startswith("https://hsreplay.net/"):
+        source_url = "https://hsreplay.net/decks/streamers/"
+    return {
+        "deck_code": deck_code,
+        "deck_name": archetype or "Deck",
+        "deck_name_en": archetype or "Deck",
+        "archetype": archetype,
+        "streamer": _first_text(row, "streamer", "streamer_login"),
+        "format": deck_format,
+        "wins": wins,
+        "losses": losses,
+        "total_games": games,
+        "peak": rank_text("peak_legend_rank"),
+        "latest": rank_text("latest_legend_rank"),
+        "worst": rank_text("worst_legend_rank"),
+        "legend_rank": rank_text("peak_legend_rank"),
+        "last_played": _first_text(row, "last_played_at"),
+        "source_id": source_id,
+        "source_site": "hsreplay.net",
+        "source_url": source_url,
+        "source_fetched_at": str(dataset.get("fetched_at") or ""),
+    }
+
+
 def normalize_streamer_stream_row(row: Dict[str, Any], *, fetched_at: str = "") -> Optional[Dict[str, Any]]:
     """Normalize a /v1/hsguru/streamer-decks row into Deckview's deck shape."""
     if not isinstance(row, dict):
@@ -523,6 +594,8 @@ def get_streamer_decks(source_ids: Optional[Iterable[str]] = None) -> tuple[List
                 rows = []
             if stype == "hearthstone_decks":
                 normalizer = normalize_hearthstone_decks_row
+            elif stype == HSREPLAY_STREAMER_STRUCTURED_TYPE:
+                normalizer = normalize_hsreplay_streamer_row
             else:
                 normalizer = normalize_streamer_row
             parsed = [deck for deck in (normalizer(row, source_id=source_id, dataset=dataset) for row in rows) if deck]

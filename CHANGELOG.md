@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- HSReplay streamer decks are a new feed source
+  (`hsreplay_streamer_decks` in `HS_DATA_API_STREAMER_SOURCES`): Standard and
+  Wild ranked decks that peaked in Legend top 1000 and every Tavern Brawl deck,
+  only when played in the last `HS_DATA_API_STREAMER_STREAM_DAYS` (1) days, so
+  older lists are not backfilled. They go through the same curation and dedupe
+  by deck code with HSGuru, and link to the HSReplay deck page.
+- Tavern Brawl decks publish to the «Потасовка» mode (format `Brawl`) and need
+  more than `HSGURU_BRAWL_MIN_GAMES` (5) games instead of the ladder's 15. Having
+  no Legend rank, they rank with top-500 decks in curation instead of last.
+- Deck and streamer names are HTML-escaped in the Telegram channel caption.
+- More unique decks reach the feed: up to 60 a day (`HSGURU_DAILY_PUBLISH_LIMIT`,
+  was 30) and 3 per archetype a day (`HSGURU_ARCHETYPE_DAILY_LIMIT`, was 2). The
+  7-day near-copy filter is unchanged.
 - The site deck feed now reads the full HSGuru streamer store
   (`/v1/hsguru/streamer-decks`, refreshed every five minutes). It used to read
   the 60-minute snapshot refreshed every three hours. The snapshot remains the

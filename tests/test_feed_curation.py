@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -158,6 +158,13 @@ class SelectFeedDecksTests(unittest.TestCase):
         self.assertEqual(selected, [])
         self.assertEqual(rejected["archetype_daily_limit"], 1)
 
+    def test_brawl_without_ranks_is_not_starved_behind_low_ladder_ranks(self) -> None:
+        brawl = candidate(encode_deck(variant(self.base, swaps=8, start=730000)), archetype="Ramp Druid", wins=6, losses=0, fmt="Потасовка")
+        top = candidate(encode_deck(variant(self.base, swaps=8, start=740000)), archetype="A Deck", wins=9, losses=7, rank="35")
+        low = candidate(encode_deck(variant(self.base, swaps=8, start=750000)), archetype="B Deck", wins=30, losses=10, rank="900")
+        selected, _ = self.select([low, brawl, top], settings=CurationSettings(publish_limit=2, daily_limit=0))
+        self.assertEqual(selected, [top, brawl])
+
     def test_top_ranks_then_pulled_winrate_then_cycle_limit(self) -> None:
         top = candidate(encode_deck(variant(self.base, swaps=8, start=700000)), archetype="A Deck", wins=9, losses=7, rank="35")
         lucky = candidate(encode_deck(variant(self.base, swaps=8, start=710000)), archetype="B Deck", wins=15, losses=1, rank="900")
@@ -245,7 +252,106 @@ class StreamerStreamTests(unittest.TestCase):
         self.assertIn("error", stats[0])
 
 
+class HSReplayStreamerTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 5, 18, 0, 0, tzinfo=timezone.utc)
+    ROW = {
+        "id": "reqvam:Qb4PvwRCqVnLUWmwru82Ag:FT_STANDARD:BGT_RANKED_STANDARD",
+        "format": "standard",
+        "game_type": "BGT_RANKED_STANDARD",
+        "deck_code": STANDARD_CODE,
+        "deck_url": "https://hsreplay.net/decks/Qb4PvwRCqVnLUWmwru82Ag/",
+        "archetype": "Coin Rogue",
+        "streamer": "reqvam",
+        "streamer_login": "reqvam",
+        "games": 40,
+        "wins": 28,
+        "losses": 12,
+        "peak_legend_rank": 3,
+        "latest_legend_rank": 3,
+        "worst_legend_rank": 37,
+        "last_played_at": "2026-12-05T17:47:17Z",
+    }
+
+    def _normalize(self, row: dict, **kwargs) -> dict | None:
+        return hs_data_api.normalize_hsreplay_streamer_row(
+            row, source_id="hsreplay_streamer_decks", dataset={"fetched_at": "t"}, now=self.NOW, **kwargs
+        )
+
+    def test_normalizes_a_ranked_row(self) -> None:
+        deck = self._normalize(self.ROW)
+        self.assertEqual(deck["format"], "Standard")
+        self.assertEqual(deck["streamer"], "reqvam")
+        self.assertEqual((deck["wins"], deck["losses"], deck["total_games"]), (28, 12, 40))
+        self.assertEqual((deck["peak"], deck["latest"], deck["worst"], deck["legend_rank"]), ("3", "3", "37", "3"))
+        self.assertEqual((deck["deck_name_en"], deck["archetype"]), ("Coin Rogue", "Coin Rogue"))
+        self.assertEqual(deck["source_url"], "https://hsreplay.net/decks/Qb4PvwRCqVnLUWmwru82Ag/")
+        self.assertEqual(deck["source_site"], "hsreplay.net")
+
+    def test_only_fresh_decks_are_candidates(self) -> None:
+        stale = dict(self.ROW, last_played_at="2026-12-04T17:00:00Z")
+        self.assertIsNone(self._normalize(stale, max_age_days=1))
+        self.assertIsNotNone(self._normalize(stale, max_age_days=2))
+        self.assertIsNone(self._normalize(dict(self.ROW, last_played_at="")))
+
+    def test_brawl_row_lands_in_the_brawl_mode(self) -> None:
+        brawl = dict(self.ROW, format="brawl", game_type="BGT_TAVERNBRAWL", peak_legend_rank=None, games=6, wins=4)
+        deck = self._normalize(brawl)
+        self.assertEqual(deck["format"], "Brawl")
+        self.assertEqual(deck["legend_rank"], "")
+        payload = hsguru_fetch._deck_to_payload(dict(deck, deck_name_source="Coin Rogue"))
+        self.assertEqual(payload["_normalized_format"], "Потасовка")
+        self.assertEqual(resolve_deck_mode(None, payload["format"], "Вольный"), "Потасовка")
+
+    def test_brawl_uses_its_own_minimum_games(self) -> None:
+        brawl = {"format": "Brawl", "wins": 4, "losses": 2, "total_games": 6}
+        ladder = dict(brawl, format="Standard")
+        with mock.patch.object(hsguru_fetch, "BRAWL_MIN_GAMES", 5), mock.patch.object(hsguru_fetch, "MIN_GAMES", 15):
+            self.assertTrue(hsguru_fetch.is_publishable_deck(brawl))
+            self.assertFalse(hsguru_fetch.is_publishable_deck(ladder))
+            self.assertFalse(hsguru_fetch.is_publishable_deck(dict(brawl, wins=3, losses=3)))
+
+    def test_unknown_rows_and_foreign_links_are_rejected(self) -> None:
+        self.assertIsNone(self._normalize(dict(self.ROW, format="twist")))
+        self.assertIsNone(self._normalize(dict(self.ROW, deck_code="not a deck")))
+        deck = self._normalize(dict(self.ROW, deck_url="javascript:alert(1)", wins=99))
+        self.assertEqual(deck["source_url"], "https://hsreplay.net/decks/streamers/")
+        self.assertEqual((deck["wins"], deck["losses"]), (40, 0))
+
+    def test_dataset_source_uses_the_hsreplay_normalizer(self) -> None:
+        dataset = {
+            "state": "ok",
+            "fetched_at": "2026-12-05T17:55:00+00:00",
+            "data": {"structured": {"type": "hsreplay_streamer_decks", "rows": [self.ROW, dict(self.ROW, format="x")]}},
+        }
+        with mock.patch.object(hs_data_api, "fetch_dataset", return_value=dataset), \
+                mock.patch.object(hs_data_api, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.NOW
+            decks, stats = hs_data_api.get_streamer_decks(["hsreplay_streamer_decks"])
+        self.assertEqual([deck["source_site"] for deck in decks], ["hsreplay.net"])
+        self.assertEqual((stats[0]["rows"], stats[0]["parsed_decks"]), (2, 1))
+
+    def test_hsreplay_is_a_default_streamer_source(self) -> None:
+        from deckview import config
+
+        self.assertIn("hsreplay_streamer_decks", config.HS_DATA_API_STREAMER_SOURCES)
+
+
 class PublishFlowTests(unittest.TestCase):
+    def test_upstream_names_are_escaped_in_the_html_caption(self) -> None:
+        from deckview.bot.publishing import _build_channel_caption
+
+        caption = _build_channel_caption(
+            deck_name='Rogue <a href="https://evil">x</a>',
+            streamer="Tom & <b>Jerry</b>",
+            wins=3,
+            losses=1,
+            deck_code=STANDARD_CODE,
+            deck_mode="Потасовка",
+        )
+        self.assertNotIn("<a href", caption)
+        self.assertIn("Rogue &lt;a href=&quot;https://evil&quot;&gt;x&lt;/a&gt;", caption)
+        self.assertIn("Tom &amp; &lt;b&gt;Jerry&lt;/b&gt;", caption)
+
     def test_source_format_beats_the_rendered_mode(self) -> None:
         self.assertEqual(resolve_deck_mode(None, "Standard", "Вольный"), "Стандарт")
         self.assertEqual(resolve_deck_mode("Потасовка", "Standard", "Вольный"), "Потасовка")

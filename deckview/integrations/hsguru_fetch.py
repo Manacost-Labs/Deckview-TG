@@ -32,6 +32,7 @@ from deckview.config import (
     HSGURU_FALLBACK_URLS,
     HSGURU_FETCH_TIMEOUT,
     HSGURU_LOCK_PATH,
+    HSGURU_BRAWL_MIN_GAMES,
     HSGURU_MIN_GAMES,
     HSGURU_MIN_PARSED_DECKS,
     HSGURU_PUBLISH_BATCH_LIMIT,
@@ -99,9 +100,11 @@ FORMAT_MAP = {
     "Wild": "Вольный",
     "Classic": "Классический",
     "Twist": "Потасовка",
+    "Brawl": "Потасовка",
 }
 
 MIN_GAMES = HSGURU_MIN_GAMES
+BRAWL_MIN_GAMES = HSGURU_BRAWL_MIN_GAMES
 
 HSGURU_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
@@ -895,11 +898,12 @@ def dedupe_decks(decks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def is_publishable_deck(deck: Dict[str, Any]) -> bool:
-    """Строгий фильтр ленты: больше 20 игр и положительный винрейт."""
+    """Фильтр ленты: больше MIN_GAMES игр (в Потасовке — BRAWL_MIN_GAMES) и плюсовой винрейт."""
     wins = int(deck.get("wins") or 0)
     losses = int(deck.get("losses") or 0)
     total = int(deck.get("total_games") or wins + losses)
-    return total > MIN_GAMES and wins > losses
+    min_games = BRAWL_MIN_GAMES if deck.get("format") == "Brawl" else MIN_GAMES
+    return total > min_games and wins > losses
 
 
 def _deck_to_payload(deck: Dict[str, Any]) -> Dict[str, Any]:

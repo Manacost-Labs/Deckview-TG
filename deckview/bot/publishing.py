@@ -5,6 +5,7 @@ Single entry point: publish_deck(payload, to_telegram=..., to_wordpress=...).
 from __future__ import annotations
 
 import asyncio
+import html
 from io import BytesIO
 from typing import Any, Dict, Optional
 
@@ -27,6 +28,7 @@ FORMAT_MAP = {
     "Wild": "Вольный",
     "Classic": "Классический",
     "Twist": "Потасовка",
+    "Brawl": "Потасовка",
 }
 
 STREAMER_EMOJI_ID = "5195238702334364849"
@@ -80,12 +82,13 @@ def _build_channel_caption(
     normalized_class = normalize_deck_class_name(deck_class)
     class_emoji = CLASS_EMOJI_ID_MAP.get(normalized_class or "")
     title_prefix = f'<tg-emoji emoji-id="{class_emoji}">🛡️</tg-emoji> ' if class_emoji else "⚔️ "
-    parts = [f"<b>{title_prefix}{deck_name}</b>", ""]
+    # Deck and streamer names come from upstream sites; the caption is HTML.
+    parts = [f"<b>{title_prefix}{html.escape(deck_name)}</b>", ""]
     if deck_mode:
         mode_emoji = MODE_EMOJI_ID_MAP.get(deck_mode)
         mode_emoji_html = f'<tg-emoji emoji-id="{mode_emoji}">🎮</tg-emoji> ' if mode_emoji else ""
         parts.append(f"{mode_emoji_html}<b>Режим:</b> {deck_mode}")
-    parts.append(f'<tg-emoji emoji-id="{STREAMER_EMOJI_ID}">👤</tg-emoji> <b>Стример:</b> {streamer}')
+    parts.append(f'<tg-emoji emoji-id="{STREAMER_EMOJI_ID}">👤</tg-emoji> <b>Стример:</b> {html.escape(streamer)}')
     parts.append(f'<tg-emoji emoji-id="{GAMES_EMOJI_ID}">🎮</tg-emoji> <b>Игр:</b> {total_games}')
     parts.append(
         f'<tg-emoji emoji-id="{WINRATE_EMOJI_ID}">{winrate_emoji}</tg-emoji> '

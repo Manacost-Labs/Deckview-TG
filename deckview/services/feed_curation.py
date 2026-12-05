@@ -29,6 +29,9 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 # its archetype's average winrate.
 PRIOR_GAMES = 30
 TOP_RANK_TIERS = (100, 500)
+# Modes without a Legend ladder (Tavern Brawl) sit in the middle tier, so the
+# missing rank does not starve them behind every ranked deck.
+UNRANKED_MODES = frozenset({"Потасовка"})
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,8 @@ def shrunk_winrate(wins: int, losses: int, archetype_winrate: Optional[float]) -
 def _priority(deck: Mapping[str, Any], archetype_winrate: Optional[float]) -> Tuple[int, float, int]:
     rank = legend_rank(deck)
     tier = next((index for index, limit in enumerate(TOP_RANK_TIERS) if rank is not None and rank <= limit), len(TOP_RANK_TIERS))
+    if rank is None and str(deck.get("_normalized_format") or "") in UNRANKED_MODES:
+        tier = 1
     wins = int(deck.get("wins") or 0)
     losses = int(deck.get("losses") or 0)
     return (tier, -shrunk_winrate(wins, losses, archetype_winrate), -(wins + losses))
