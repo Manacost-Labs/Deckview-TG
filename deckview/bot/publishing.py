@@ -236,6 +236,7 @@ async def publish_deck(
     worst = _str_or_empty(payload.get("worst"))
     legend_rank = _str_or_empty(payload.get("legend_rank"))
     source_url = payload.get("source_url") or ""
+    twitch_login = _str_or_empty(payload.get("twitch_login"))
 
     tg_ok = False
     if to_telegram and CHANNEL_ID:
@@ -270,6 +271,7 @@ async def publish_deck(
             latest=latest,
             worst=worst,
             legend_rank=legend_rank,
+            twitch_login=twitch_login,
         )
 
     return {

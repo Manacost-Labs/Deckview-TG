@@ -126,6 +126,7 @@ class WordPressClient:
         latest: str = "",
         worst: str = "",
         legend_rank: str = "",
+        twitch_login: str = "",
     ) -> Dict[str, Any]:
         tag_list = []
         if streamer:
@@ -185,6 +186,8 @@ class WordPressClient:
             payload_data["worst"] = post_data["meta"]["_deck_worst"]
         if post_data["meta"]["_deck_legend_rank"] != "" and str(post_data["meta"]["_deck_legend_rank"]).strip().isdigit():
             payload_data["legend_rank"] = int(post_data["meta"]["_deck_legend_rank"])
+        if twitch_login:
+            payload_data["twitch_login"] = twitch_login
         self._request("POST", f"/wp-json/manacost/v1/deck-meta/{post_id}", data=json.dumps(payload_data, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"})
         return {"success": True, "post_id": post_id, "url": result["data"].get("link"), "data": result["data"]}
 
@@ -220,6 +223,7 @@ def create_hs_deck_post(
     latest: str = "",
     worst: str = "",
     legend_rank: str = "",
+    twitch_login: str = "",
 ) -> bool:
     if not get_client().enabled:
         return False
@@ -246,5 +250,6 @@ def create_hs_deck_post(
         latest=latest,
         worst=worst,
         legend_rank=legend_rank,
+        twitch_login=twitch_login,
     )
     return post_result["success"]

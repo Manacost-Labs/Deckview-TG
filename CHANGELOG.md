@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- HSReplay decks send the streamer's Twitch login to the site
+  (`twitch_login` in `manacost/v1/deck-meta`), so the deck card links the
+  Twitch channel. Only a valid login (4–25 of `a-z0-9_`) is sent.
 - HSReplay streamer decks are a new feed source
   (`hsreplay_streamer_decks` in `HS_DATA_API_STREAMER_SOURCES`): Standard and
   Wild ranked decks that peaked in Legend top 1000 and every Tavern Brawl deck,

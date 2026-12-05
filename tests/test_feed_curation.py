@@ -286,6 +286,29 @@ class HSReplayStreamerTests(unittest.TestCase):
         self.assertEqual((deck["deck_name_en"], deck["archetype"]), ("Coin Rogue", "Coin Rogue"))
         self.assertEqual(deck["source_url"], "https://hsreplay.net/decks/Qb4PvwRCqVnLUWmwru82Ag/")
         self.assertEqual(deck["source_site"], "hsreplay.net")
+        self.assertEqual(deck["twitch_login"], "reqvam")
+
+    def test_twitch_login_reaches_the_site_only_when_valid(self) -> None:
+        from deckview.integrations.wordpress import WordPressClient
+
+        self.assertEqual(self._normalize(dict(self.ROW, streamer_login="bad login/<x>"))["twitch_login"], "")
+        payload = hsguru_fetch._deck_to_payload(dict(self._normalize(self.ROW), deck_name_source="Coin Rogue"))
+        self.assertEqual(payload["twitch_login"], "reqvam")
+
+        sent = []
+
+        def fake_request(method, path, data=None, headers=None, timeout=None):
+            sent.append((path, json.loads(data.decode("utf-8")) if data else None))
+            return {"success": True, "data": {"id": 7, "link": "https://example.test/deck/7"}}
+
+        client = WordPressClient()
+        with mock.patch.object(client, "_request", side_effect=fake_request), \
+                mock.patch.object(client, "find_term_id", return_value=None):
+            client.create_deck_post(title="Coin Rogue", deck_code=STANDARD_CODE, dust_cost=0, streamer="reqvam", twitch_login="reqvam")
+            client.create_deck_post(title="Coin Rogue", deck_code=STANDARD_CODE, dust_cost=0, streamer="X")
+        meta_bodies = [body for path, body in sent if path.startswith("/wp-json/manacost/v1/deck-meta/")]
+        self.assertEqual(meta_bodies[0]["twitch_login"], "reqvam")
+        self.assertNotIn("twitch_login", meta_bodies[1])
 
     def test_only_fresh_decks_are_candidates(self) -> None:
         stale = dict(self.ROW, last_played_at="2026-12-04T17:00:00Z")

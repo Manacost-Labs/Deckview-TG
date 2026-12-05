@@ -51,6 +51,7 @@ _dataset_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 _archetype_winrate_cache: Dict[str, tuple[float, Dict[str, float]]] = {}
 _db_decks_cache: Dict[tuple[str, str, str, str, int], tuple[float, List[Dict[str, Any]]]] = {}
 _deck_code_re = re.compile(r"\bAAE[A-Za-z0-9+/]{40,}={0,3}")
+_twitch_login_re = re.compile(r"^[a-z0-9_]{4,25}$")
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -416,6 +417,7 @@ def normalize_hsreplay_streamer_row(
     source_url = _first_text(row, "deck_url")
     if not source_url.startswith("https://hsreplay.net/"):
         source_url = "https://hsreplay.net/decks/streamers/"
+    twitch_login = _first_text(row, "streamer_login").lower()
     return {
         "deck_code": deck_code,
         "deck_name": archetype or "Deck",
@@ -435,6 +437,7 @@ def normalize_hsreplay_streamer_row(
         "source_site": "hsreplay.net",
         "source_url": source_url,
         "source_fetched_at": str(dataset.get("fetched_at") or ""),
+        "twitch_login": twitch_login if _twitch_login_re.match(twitch_login) else "",
     }
 
 

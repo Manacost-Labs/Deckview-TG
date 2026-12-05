@@ -921,6 +921,7 @@ def _deck_to_payload(deck: Dict[str, Any]) -> Dict[str, Any]:
         "worst": deck.get("worst", ""),
         "legend_rank": deck.get("legend_rank", ""),
         "source_url": deck.get("source_url", ""),
+        "twitch_login": deck.get("twitch_login", ""),
     }
     payload["_normalized_format"] = mode
     archetype_name = str(deck.get("archetype") or deck.get("deck_name_source") or deck.get("deck_name_en") or "").strip()
