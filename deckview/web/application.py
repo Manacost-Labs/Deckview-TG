@@ -398,27 +398,57 @@ def deckview_api_translate():
         names = request.args.getlist("name") or request.args.getlist("deck_name")
     if isinstance(names, str):
         names = [names]
+    elif names is not None and not isinstance(names, list):
+        return jsonify({"success": False, "error": "names must be a list of strings"}), 400
 
     single_name = data.get("name") or data.get("deck_name") or request.args.get("name") or request.args.get("deck_name")
-    if not names and single_name:
+    if not names and single_name is not None:
+        if not isinstance(single_name, str):
+            return jsonify({"success": False, "error": "name must be a string"}), 400
         names = [single_name]
 
     if not names:
         return jsonify({"success": False, "error": "name or names required"}), 400
 
-    archetypes = load_archetypes()
-    items = []
+    clean_names = []
     for name in names:
-        source = str(name or "").strip()
-        if not source:
+        if not isinstance(name, str):
+            return jsonify({"success": False, "error": "each name must be a string"}), 400
+        cleaned = name.strip()
+        if not cleaned:
             continue
-        items.append({
-            "source": source,
-            "translated": translate_deck_name(source, archetypes),
-        })
-
-    if not items:
+        if len(cleaned) > 180:
+            return jsonify({"success": False, "error": "each name must be at most 180 characters"}), 400
+        clean_names.append(cleaned)
+    if not clean_names:
         return jsonify({"success": False, "error": "name or names required"}), 400
+    if len(clean_names) > 1000:
+        return jsonify({"success": False, "error": "at most 1000 names per request"}), 400
+
+    items = None
+    try:
+        from deckview.integrations.hs_data_api import translate_archetype_batch
+        upstream_items = translate_archetype_batch(clean_names)
+        if len(upstream_items) == len(clean_names):
+            items = [
+                {
+                    "source": str(row.get("source") or src),
+                    "translated": str(row.get("translated") or src),
+                }
+                for src, row in zip(clean_names, upstream_items)
+            ]
+    except Exception:
+        items = None
+
+    if items is None:
+        archetypes = load_archetypes()
+        items = [
+            {
+                "source": source,
+                "translated": translate_deck_name(source, archetypes),
+            }
+            for source in clean_names
+        ]
 
     response = {
         "success": True,
@@ -436,13 +466,46 @@ def deckview_api_archetypes():
     if auth_error:
         return auth_error
 
-    search = (request.args.get("search") or "").strip() or None
+    search = (request.args.get("search") or "").strip()[:180] or None
     try:
         limit = int(request.args.get("limit", "200"))
     except ValueError:
         limit = 200
-    limit = min(max(limit, 1), 500)
-    rows = get_all_archetypes(search=search)[:limit]
+    limit = min(max(limit, 1), 1000)
+
+    rows = None
+    try:
+        from deckview.integrations.hs_data_api import fetch_archetype_dictionary
+        payload = fetch_archetype_dictionary()
+        raw_items = payload.get("items")
+        if isinstance(raw_items, list) and raw_items:
+            needle = search.lower() if search else None
+            filtered = []
+            for row in raw_items:
+                if not isinstance(row, dict):
+                    continue
+                name_en = str(row.get("name_en") or "").strip()
+                name_ru = str(row.get("name_ru") or "").strip()
+                if not name_en or not name_ru:
+                    continue
+                if needle and needle not in name_en.lower() and needle not in name_ru.lower():
+                    continue
+                filtered.append({
+                    "id": row.get("id"),
+                    "name_en": name_en,
+                    "name_ru": name_ru,
+                    "source": row.get("source"),
+                    "created_at": row.get("created_at"),
+                    "updated_at": row.get("updated_at"),
+                })
+                if len(filtered) >= limit:
+                    break
+            rows = filtered
+    except Exception:
+        rows = None
+
+    if rows is None:
+        rows = get_all_archetypes(search=search)[:limit]
     return jsonify({
         "success": True,
         "count": len(rows),
