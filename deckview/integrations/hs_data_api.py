@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 import urllib.error
@@ -50,6 +51,36 @@ _HSREPLAY_FORMATS = {"standard": "Standard", "wild": "Wild", "brawl": "Brawl"}
 _dataset_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 _archetype_winrate_cache: Dict[str, tuple[float, Dict[str, float]]] = {}
 _db_decks_cache: Dict[tuple[str, str, str, str, int], tuple[float, List[Dict[str, Any]]]] = {}
+_ARCHETYPE_DICT_TTL = 60.0
+_ARCHETYPE_DICT_ERROR_BACKOFF = 15.0
+_ARCHETYPE_MAX_BATCH = 1000
+_ARCHETYPE_MAX_NAME_LEN = 180
+_archetype_dict_lock = threading.Lock()
+_archetype_dict_generation = 0
+_archetype_dict_cache: Optional[tuple[float, str, Dict[str, Any]]] = None
+
+
+class _PreserveMethodRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTP 307/308 redirects on POST without downgrading method or dropping body."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code in (307, 308):
+            new_headers = {
+                k: v for k, v in req.header_items()
+                if k.lower() not in ("host", "content-length")
+            }
+            return urllib.request.Request(
+                newurl,
+                data=req.data,
+                headers=new_headers,
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+                method=req.get_method(),
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_redirect_opener = urllib.request.build_opener(_PreserveMethodRedirectHandler())
 _deck_code_re = re.compile(r"\bAAE[A-Za-z0-9+/]{40,}={0,3}")
 _twitch_login_re = re.compile(r"^[a-z0-9_]{4,25}$")
 
@@ -700,3 +731,124 @@ def parse_popularity(value: Any) -> tuple[str, int]:
     if match_games:
         game_count = _safe_int(match_games.group(1))
     return popularity, game_count
+
+
+def invalidate_archetype_dictionary_cache() -> None:
+    global _archetype_dict_cache, _archetype_dict_generation
+    with _archetype_dict_lock:
+        _archetype_dict_generation += 1
+        _archetype_dict_cache = None
+
+
+def fetch_archetype_dictionary(*, use_cache: bool = True, timeout: float = 5.0) -> Dict[str, Any]:
+    """Fetch the unified archetype translation dictionary from api.kolodahearthstone.com."""
+    global _archetype_dict_cache
+    if not HS_DATA_API_ENABLED:
+        raise HSDataAPIError("HS Data API is disabled")
+
+    now = time.monotonic()
+    cached_etag = ""
+    cached_payload: Optional[Dict[str, Any]] = None
+    with _archetype_dict_lock:
+        generation = _archetype_dict_generation
+        if use_cache and _archetype_dict_cache is not None:
+            fetched_at, cached_etag, cached_payload = _archetype_dict_cache
+            if now - fetched_at < _ARCHETYPE_DICT_TTL:
+                return cached_payload
+
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": HS_DATA_API_USER_AGENT,
+    }
+    if use_cache and cached_etag:
+        headers["If-None-Match"] = cached_etag
+
+    request = urllib.request.Request(
+        _api_url("translate/archetype/dictionary"),
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=min(timeout, HS_DATA_API_TIMEOUT)) as response:
+            etag = response.headers.get("ETag") or ""
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            if e.code == 304 and use_cache and cached_payload is not None:
+                with _archetype_dict_lock:
+                    if generation == _archetype_dict_generation:
+                        _archetype_dict_cache = (time.monotonic(), cached_etag, cached_payload)
+                return cached_payload
+            if use_cache and cached_payload is not None:
+                with _archetype_dict_lock:
+                    if generation == _archetype_dict_generation:
+                        backoff_at = time.monotonic() - _ARCHETYPE_DICT_TTL + _ARCHETYPE_DICT_ERROR_BACKOFF
+                        _archetype_dict_cache = (backoff_at, cached_etag, cached_payload)
+                return cached_payload
+            snippet = e.read(240).decode("utf-8", "replace").replace("\n", " ").strip()
+            raise HSDataAPIError(f"translate/archetype/dictionary HTTP {e.code}: {snippet}") from e
+        finally:
+            e.close()
+    except Exception as e:
+        if use_cache and cached_payload is not None:
+            with _archetype_dict_lock:
+                if generation == _archetype_dict_generation:
+                    backoff_at = time.monotonic() - _ARCHETYPE_DICT_TTL + _ARCHETYPE_DICT_ERROR_BACKOFF
+                    _archetype_dict_cache = (backoff_at, cached_etag, cached_payload)
+            return cached_payload
+        raise HSDataAPIError(f"translate/archetype/dictionary: {e}") from e
+
+    if not isinstance(payload, dict):
+        raise HSDataAPIError("translate/archetype/dictionary: non-object JSON payload")
+    with _archetype_dict_lock:
+        if generation == _archetype_dict_generation:
+            _archetype_dict_cache = (time.monotonic(), etag, payload)
+    return payload
+
+
+def translate_archetype_batch(
+    names: List[str],
+    *,
+    mode: str = "layered",
+    disambiguate: bool = False,
+    timeout: float = 5.0,
+) -> List[Dict[str, Any]]:
+    """Translate a list of English archetype names via /translate/archetype/batch."""
+    if not HS_DATA_API_ENABLED:
+        raise HSDataAPIError("HS Data API is disabled")
+    clean = [str(n or "").strip() for n in names if str(n or "").strip()]
+    if not clean:
+        return []
+    if len(clean) > _ARCHETYPE_MAX_BATCH:
+        raise HSDataAPIError(f"at most {_ARCHETYPE_MAX_BATCH} names allowed")
+    if any(len(item) > _ARCHETYPE_MAX_NAME_LEN for item in clean):
+        raise HSDataAPIError(f"archetype name exceeds {_ARCHETYPE_MAX_NAME_LEN} chars")
+    body = json.dumps(
+        {"names": clean, "mode": mode, "disambiguate": disambiguate},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        _api_url("translate/archetype/batch"),
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": HS_DATA_API_USER_AGENT,
+        },
+    )
+    try:
+        with _redirect_opener.open(request, timeout=min(timeout, HS_DATA_API_TIMEOUT)) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            snippet = e.read(240).decode("utf-8", "replace").replace("\n", " ").strip()
+            raise HSDataAPIError(f"translate/archetype/batch HTTP {e.code}: {snippet}") from e
+        finally:
+            e.close()
+    except Exception as e:
+        raise HSDataAPIError(f"translate/archetype/batch: {e}") from e
+
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise HSDataAPIError("translate/archetype/batch: missing items list")
+    return [row for row in items if isinstance(row, dict)]

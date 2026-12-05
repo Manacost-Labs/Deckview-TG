@@ -725,8 +725,34 @@ def _parse_decks_from_text(soup: BeautifulSoup, archetypes: Dict[str, str]) -> L
 def load_archetypes() -> Dict[str, str]:
     """
     Загружает таблицу перевода архетипов (English -> Russian).
-    Сначала пробует локальную БД, при пустой таблице — из Google Таблицы.
+    Приоритет: единый справочник api.kolodahearthstone.com/translate/archetype/dictionary,
+    при недоступности — локальная БД, при пустой таблице — Google Таблица.
     """
+    if HS_DATA_API_ENABLED:
+        try:
+            from deckview.integrations.hs_data_api import fetch_archetype_dictionary
+            payload = fetch_archetype_dictionary()
+            layered = payload.get("layered_map")
+            if isinstance(layered, dict) and layered:
+                return {
+                    str(k).strip().lower(): str(v).strip()
+                    for k, v in layered.items()
+                    if str(k).strip() and str(v).strip()
+                }
+            items = payload.get("items")
+            if isinstance(items, list) and items:
+                result = {
+                    str(row.get("name_en") or "").strip().lower(): str(row.get("name_ru") or "").strip()
+                    for row in items
+                    if isinstance(row, dict)
+                    and str(row.get("name_en") or "").strip()
+                    and str(row.get("name_ru") or "").strip()
+                }
+                if result:
+                    return result
+        except Exception as exc:
+            print(f"[HSGuru] Единый API переводов архетипов недоступен, используем резерв: {exc}")
+
     try:
         from deckview.repositories.web import get_all_archetypes as _db_archetypes
         rows = _db_archetypes()

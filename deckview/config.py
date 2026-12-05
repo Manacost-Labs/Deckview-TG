@@ -200,7 +200,7 @@ HS_DATA_API_ENABLED = os.getenv("HS_DATA_API_ENABLED", "1").strip().lower() in (
     "yes",
     "on",
 )
-HS_DATA_API_BASE_URL = os.getenv("HS_DATA_API_BASE_URL", "https://api.hs-manacost.ru").rstrip("/")
+HS_DATA_API_BASE_URL = os.getenv("HS_DATA_API_BASE_URL", "https://api.kolodahearthstone.com").rstrip("/")
 HS_DATA_API_TIMEOUT = max(
     5,
     float(os.getenv("HS_DATA_API_TIMEOUT", "20").replace(",", ".")),
